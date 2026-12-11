@@ -22,10 +22,15 @@ def read_midi(path, *, clip=False):
     midi = mido.MidiFile(clip=clip)
     with open(path, 'rb') as stream, meta_charset(midi.charset):
         midi.type, count, midi.ticks_per_beat = smf.read_file_header(stream)
-        for _ in range(count):
+        while len(midi.tracks) < count:
             name, size = smf.read_chunk_header(stream)
             if name != b'MTrk':
-                raise OSError('MIDI 音轨头无效。')
+                if size:
+                    # Seeking alone can succeed past EOF. Check the last payload byte.
+                    stream.seek(size - 1, os.SEEK_CUR)
+                    if not stream.read(1):
+                        raise EOFError('MIDI 块数据不完整。')
+                continue
             data = stream.read(size)
             if len(data) != size:
                 raise EOFError('MIDI 音轨数据不完整。')
@@ -161,8 +166,8 @@ class MidiDocument:
                    max((note.end for note in self.notes.values()), default=0))
 
     def _validate(self, note):
-        if not all(isinstance(getattr(note, name), int) for name in
-                   ('id', 'track', 'channel', 'pitch', 'start', 'end', 'velocity')):
+        values = (note.id, note.track, note.channel, note.pitch, note.start, note.end, note.velocity)
+        if any(not isinstance(value, int) or isinstance(value, bool) for value in values):
             raise ValueError('音符参数必须是整数。')
         if not (0 <= note.track < len(self.tracks) and 0 <= note.channel <= 15 and
                 0 <= note.pitch <= 127 and 1 <= note.velocity <= 127 and 0 <= note.start <= note.end):
@@ -180,9 +185,10 @@ class MidiDocument:
         self.revision += 1
 
     def commit(self, notes=(), remove=(), label='编辑音符'):
-        after = {note.id: note for note in notes}
-        for note in after.values():
+        after = {}
+        for note in notes:
             self._validate(note)
+            after[note.id] = note
         after.update({identity: None for identity in remove})
         after = {identity: note for identity, note in after.items() if self.notes.get(identity) != note}
         if not after:

@@ -2,13 +2,33 @@
 
 import collections
 import ctypes
+from ctypes import wintypes
 from dataclasses import dataclass
+import ntpath
 import os
 import queue
 import threading
 import time
 
 from midi_engine import KeyboardPlayer, NOTE_MAP, map_note, DRUM_CHANNEL, ALL_KEYS, normalize_available_keys
+
+
+_ERROR_INSUFFICIENT_BUFFER = 122
+_user32 = _kernel32 = None
+if os.name == 'nt':
+    _user32 = ctypes.WinDLL('user32', use_last_error=True)
+    _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
 
 
 @dataclass(frozen=True)
@@ -28,31 +48,26 @@ class LiveSettings:
 
 
 def is_genshin_foreground():
-    if os.name != 'nt':
+    if _user32 is None:
         return False
-    from ctypes import wintypes
-    user32 = ctypes.WinDLL('user32', use_last_error=True)
-    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-    user32.GetForegroundWindow.restype = wintypes.HWND
-    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD,
-                                                 wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    hwnd = _user32.GetForegroundWindow()
     pid = wintypes.DWORD()
-    user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
-    handle = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not hwnd or not _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+        return False
+    handle = _kernel32.OpenProcess(0x1000, False, pid.value)
     if not handle:
         return False
     try:
-        size = wintypes.DWORD(32768)
-        name = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
-            return False
-        return os.path.basename(name.value).casefold() in {'yuanshen.exe', 'genshinimpact.exe'}
+        for capacity in (512, 32768):
+            size = wintypes.DWORD(capacity)
+            name = ctypes.create_unicode_buffer(capacity)
+            if _kernel32.QueryFullProcessImageNameW(handle, 0, name, ctypes.byref(size)):
+                return ntpath.basename(name.value).casefold() in {'yuanshen.exe', 'genshinimpact.exe'}
+            if ctypes.get_last_error() != _ERROR_INSUFFICIENT_BUFFER:
+                break
+        return False
     finally:
-        kernel32.CloseHandle(handle)
+        _kernel32.CloseHandle(handle)
 
 
 class LiveNoteState:

@@ -68,6 +68,26 @@ def simple(rows, midi_type=0):
 
 
 class MidiDocumentTests(unittest.TestCase):
+    def test_read_midi_skips_unknown_chunks_between_tracks(self):
+        header = b'MThd\x00\x00\x00\x06\x00\x01\x00\x02\x01\xe0'
+        first = b'MTrk\x00\x00\x00\x04\x0c\xff\x2f\x00'
+        second = b'MTrk\x00\x00\x00\x04\x1f\xff\x2f\x00'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'unknown-chunks.mid'
+            path.write_bytes(header + first + b'JUNK\x00\x00\x00\x04MTrk'
+                             + b'ZERO\x00\x00\x00\x00' + second)
+            midi = read_midi(path)
+        self.assertEqual(absolute(midi), [[(12, mido.MetaMessage('end_of_track'))],
+                                         [(31, mido.MetaMessage('end_of_track'))]])
+
+    def test_read_midi_rejects_truncated_unknown_chunk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'truncated-chunk.mid'
+            path.write_bytes(b'MThd\x00\x00\x00\x06\x00\x00\x00\x01\x01\xe0'
+                             b'JUNK\x00\x00\x00\x04abc')
+            with self.assertRaisesRegex(EOFError, '数据不完整'):
+                read_midi(path)
+
     def test_unchanged_roundtrip_preserves_every_event_and_original_ticks(self):
         original = fixture()
         document = MidiDocument(original)
@@ -265,6 +285,17 @@ class MidiDocumentTests(unittest.TestCase):
             doc.commit([replace(a, pitch=a.pitch + 1), replace(b, pitch=200)])
         self.assertEqual(doc.notes, before)
         self.assertFalse(doc.can_undo)
+        self.assertFalse(doc.dirty)
+
+    def test_commit_rejects_boolean_note_fields(self):
+        doc = MidiDocument(fixture())
+        note = next(iter(doc.notes.values()))
+        for field in ('id', 'track', 'channel', 'pitch', 'start', 'end', 'velocity'):
+            for value in (True, False):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, '必须是整数'):
+                    doc.commit([replace(note, **{field: value})])
+        with self.assertRaises(ValueError):
+            doc.commit([replace(note, id=True), doc.notes[1]])
         self.assertFalse(doc.dirty)
 
     def test_failed_atomic_replace_keeps_destination_and_dirty_state(self):
