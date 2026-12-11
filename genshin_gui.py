@@ -1,5 +1,7 @@
 import os
+from pathlib import Path
 import sys
+import subprocess
 import time
 import random
 import threading
@@ -10,28 +12,37 @@ import ctypes
 from ctypes import wintypes
 import tkinter as tk
 from scrollable_frame import ScrollableFrame
-from tkinter import ttk, messagebox, simpledialog
-from song_memory import clamp_ratio, normalize_memory, normalize_play_range, normalize_source_range, preferred_memory, resolve_memory_start
-from song_library import (SORT_MODES, normalize_sort_mode, song_key, song_entry,
-                          sort_songs, register_songs, format_timestamp)
+from tkinter import ttk, messagebox, simpledialog, filedialog
 
 try:
     import pydirectinput
-except ImportError:
-    os.system("pip install pydirectinput")
+except ModuleNotFoundError as error:
+    if error.name != "pydirectinput" or getattr(sys, "frozen", False):
+        raise
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "pydirectinput"])
     import pydirectinput
 
 try:
     import mido
-except ImportError:
-    os.system("pip install mido")
+except ModuleNotFoundError as error:
+    if error.name != "mido" or getattr(sys, "frozen", False):
+        raise
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "mido"])
     import mido
 
 pydirectinput.PAUSE = 0
 pydirectinput.FAILSAFE = False
 
+from global_hotkey import GlobalHotkey
+from midi_document import MidiDocument
+from midi_editor import MidiEditorWindow
+from song_memory import clamp_ratio, normalize_memory, normalize_play_range, normalize_source_range, preferred_memory, resolve_memory_start
+from song_library import (SORT_MODES, normalize_sort_mode, song_key, song_entry,
+                          sort_songs, register_songs, format_timestamp,
+                          related_versions, link_edited_version, rename_filename, renamed_song_store)
 from midi_engine import (
     NOTE_MAP, DRUM_CHANNEL, DURATION_MODES, TIME_EPSILON, KeyboardPlayer,
+    KEY_ROWS, ALL_KEYS, normalize_available_keys,
     analyze_midi, auto_select_channels, filter_channels, detect_melody,
     detect_glissando, remove_glissando, keep_melody_only, find_best_transpose,
     count_playable, count_chords, finalize_notes, performance_duration,
@@ -69,11 +80,13 @@ def gm_name(program):
 
 
 def build_report_text(info, tagged, offset, mode_desc, gliss_runs, gliss_notes,
-                      enable_fold=False, suggested_offsets=None):
+                      enable_fold=False, suggested_offsets=None, available_keys=None):
     suggested_offsets = suggested_offsets or {
-        fold: find_best_transpose(tagged, fold) for fold in (False, True)}
+        fold: find_best_transpose(tagged, fold, available_keys) for fold in (False, True)}
+    available_keys = normalize_available_keys(available_keys)
     melody_count = sum(note.melody for note in tagged)
     lines = ["=" * 45, "       MIDI 曲目解析报告", "=" * 45,
+             f"可用琴键         : {len(available_keys)}/21",
              f"物理音轨总数     : {info['total_tracks']} 条",
              f"筛选后含音符音轨 : {len({note.track for note in tagged})} 条",
              f"旋律识别         : {mode_desc}", "", "乐器（按 MIDI 通道区分）:"]
@@ -87,7 +100,7 @@ def build_report_text(info, tagged, offset, mode_desc, gliss_runs, gliss_notes,
                   f"扫音检测         : {gliss_runs} 段，共 {gliss_notes} 个音", "", "----- 分别计算转调 -----"])
     for fold in (False, True):
         suggested = suggested_offsets[fold]
-        mel, acc = count_playable(tagged, suggested, fold)
+        mel, acc = count_playable(tagged, suggested, fold, available_keys)
         label = "开启折叠" if fold else "关闭折叠"
         lines.append(f"  {label}: 建议 {suggested:+d} 半音；可弹 {mel + acc}/{len(tagged)}（旋律 {mel} / 伴奏 {acc}）")
     lines.append(f"当前采用         : {'开启' if enable_fold else '关闭'}八度折叠，建议 {offset:+d} 半音")
@@ -107,162 +120,6 @@ class Player(KeyboardPlayer):
                  *, region_start_ratio=0.0, end_ratio=1.0):
         super().__init__(notes, speed, start_ratio, progress_cb, log_cb, finish_cb,
                          keyboard=pydirectinput, region_start_ratio=region_start_ratio, end_ratio=end_ratio)
-
-
-class GlobalHotkey:
-    """基于 Windows RegisterHotKey 的全局快捷键，不依赖额外第三方库。"""
-
-    MODIFIERS = {
-        "ALT": 0x0001,
-        "CTRL": 0x0002,
-        "CONTROL": 0x0002,
-        "SHIFT": 0x0004,
-        "WIN": 0x0008,
-        "WINDOWS": 0x0008,
-    }
-    SPECIAL_KEYS = {
-        "SPACE": 0x20,
-        "TAB": 0x09,
-        "ENTER": 0x0D,
-        "ESC": 0x1B,
-        "ESCAPE": 0x1B,
-        "INSERT": 0x2D,
-        "DELETE": 0x2E,
-        "HOME": 0x24,
-        "END": 0x23,
-        "PAGEUP": 0x21,
-        "PAGEDOWN": 0x22,
-    }
-    # 常用标点使用 Windows 虚拟键码；名称形式可以避免“+”与组合键分隔符冲突。
-    SYMBOL_KEYS = {
-        "/": (0xBF, "/"),
-        "SLASH": (0xBF, "/"),
-        "-": (0xBD, "-"),
-        "MINUS": (0xBD, "-"),
-        "=": (0xBB, "="),
-        "EQUAL": (0xBB, "="),
-        "+": (0x6B, "Num+"),
-        "PLUS": (0x6B, "Num+"),
-        "*": (0x6A, "Num*"),
-        "MULTIPLY": (0x6A, "Num*"),
-        ",": (0xBC, ","),
-        "COMMA": (0xBC, ","),
-        ".": (0xBE, "."),
-        "PERIOD": (0xBE, "."),
-        ";": (0xBA, ";"),
-        "SEMICOLON": (0xBA, ";"),
-        "'": (0xDE, "'"),
-        "QUOTE": (0xDE, "'"),
-        "[": (0xDB, "["),
-        "LBRACKET": (0xDB, "["),
-        "]": (0xDD, "]"),
-        "RBRACKET": (0xDD, "]"),
-        "\\": (0xDC, "\\"),
-        "BACKSLASH": (0xDC, "\\"),
-        "`": (0xC0, "`"),
-        "BACKTICK": (0xC0, "`"),
-        "NUM/": (0x6F, "Num/"),
-        "NUM*": (0x6A, "Num*"),
-        "NUM-": (0x6D, "Num-"),
-        "NUM+": (0x6B, "Num+"),
-        "NUM.": (0x6E, "Num."),
-    }
-    HOTKEY_ID = 0x4A71
-    WM_HOTKEY = 0x0312
-    WM_QUIT = 0x0012
-    MOD_NOREPEAT = 0x4000
-
-    def __init__(self, hotkey_text, callback):
-        self.hotkey_text = hotkey_text
-        self.callback = callback
-        self.thread = None
-        self.thread_id = None
-        self.ready = threading.Event()
-        self.registered = False
-        self.error_code = 0
-        self.modifiers = 0
-        self.vk = 0
-        self.normalized = ""
-
-    @classmethod
-    def parse(cls, text):
-        raw = text.strip().replace("＋", "+")
-        # “+”本身表示主键；组合键中的加号请写成 Plus 或 Num+。
-        if raw == "+":
-            parts = ["NUM+"]
-        else:
-            upper_raw = raw.upper()
-            # 保护 Num+，避免被作为组合键分隔符拆开。
-            protected = upper_raw.replace("NUM+", "NUMPLUS")
-            parts = [p.strip() for p in protected.split("+") if p.strip()]
-            parts = ["NUM+" if p == "NUMPLUS" else p for p in parts]
-        if not parts:
-            raise ValueError("快捷键不能为空")
-        modifiers = 0
-        modifier_names = []
-        main_key = None
-        vk = None
-        for part in parts:
-            if part in cls.MODIFIERS:
-                modifiers |= cls.MODIFIERS[part]
-                canonical = "Ctrl" if part in ("CTRL", "CONTROL") else (
-                    "Alt" if part == "ALT" else ("Shift" if part == "SHIFT" else "Win")
-                )
-                if canonical not in modifier_names:
-                    modifier_names.append(canonical)
-                continue
-            if main_key is not None:
-                raise ValueError("快捷键只能包含一个主按键")
-            if len(part) == 1 and ("A" <= part <= "Z" or "0" <= part <= "9"):
-                vk = ord(part)
-                main_key = part
-            elif part.startswith("F") and part[1:].isdigit() and 1 <= int(part[1:]) <= 24:
-                vk = 0x70 + int(part[1:]) - 1
-                main_key = part
-            elif part in cls.SPECIAL_KEYS:
-                vk = cls.SPECIAL_KEYS[part]
-                main_key = "Esc" if part in ("ESC", "ESCAPE") else part.title()
-            elif part in cls.SYMBOL_KEYS:
-                vk, main_key = cls.SYMBOL_KEYS[part]
-            else:
-                raise ValueError(f"不支持的按键：{part}")
-        if main_key is None:
-            raise ValueError("请指定主按键，例如 F8、/、Num+ 或 Ctrl+Alt+L")
-        normalized = "+".join(modifier_names + [main_key])
-        return modifiers, vk, normalized
-
-    def start(self):
-        self.modifiers, self.vk, self.normalized = self.parse(self.hotkey_text)
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-        self.ready.wait(timeout=1.0)
-        return self.registered
-
-    def stop(self):
-        if self.thread_id:
-            ctypes.windll.user32.PostThreadMessageW(self.thread_id, self.WM_QUIT, 0, 0)
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=1.0)
-
-    def _run(self):
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        self.thread_id = kernel32.GetCurrentThreadId()
-        flags = self.modifiers | self.MOD_NOREPEAT
-        self.registered = bool(user32.RegisterHotKey(None, self.HOTKEY_ID, flags, self.vk))
-        if not self.registered:
-            self.error_code = ctypes.get_last_error()
-            self.ready.set()
-            return
-        self.ready.set()
-        msg = wintypes.MSG()
-        try:
-            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                if msg.message == self.WM_HOTKEY and msg.wParam == self.HOTKEY_ID:
-                    self.callback()
-        finally:
-            user32.UnregisterHotKey(None, self.HOTKEY_ID)
-            self.registered = False
 
 
 # ==================== GUI ====================
@@ -296,6 +153,7 @@ class App:
         self.music_dir = os.path.join(self.base_dir, "songs")
         self.label_store_path = os.path.join(self.base_dir, "song_labels.json")
         self.label_store = self._load_label_store()
+        self.available_keys = normalize_available_keys(self.label_store['settings'].get('available_keys'))
         self.current_song_name = None
         self.current_song_key = None
         # 起播点与不断更新的播放进度分离，避免记忆被进度回调覆盖。
@@ -309,6 +167,9 @@ class App:
         self._range_dragging = None
         self._suggestion_source_range = None
         self.hotkey_managers = {}
+        self.midi_editor = None
+        self._renaming_song = False
+        self._version_focus = None
 
         self.info = None
         self.tagged = None
@@ -379,11 +240,19 @@ class App:
         top.grid(row=0, column=0, sticky="ew", padx=8, pady=4)
         ttk.Label(top, text="搜索:").grid(row=0, column=0, **pad)
         self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", lambda *a: self._filter_songs())
+        self.search_var.trace_add("write", lambda *a: self._on_search_changed())
         ttk.Entry(top, textvariable=self.search_var, width=22).grid(row=0, column=1, **pad)
-        self.song_combo = ttk.Combobox(top, state="readonly", width=42)
-        self.song_combo.grid(row=0, column=2, **pad)
-        self.song_combo.bind("<<ComboboxSelected>>", lambda e: self._refresh_song_times())
+        picker = ttk.Frame(top)
+        picker.grid(row=0, column=2, sticky="ew", **pad)
+        self.song_combo = ttk.Combobox(picker, state="readonly", width=38)
+        self.song_combo.pack(side="left", fill="x", expand=True)
+        self.song_combo.bind("<<ComboboxSelected>>", self._on_song_selected)
+        self.song_combo.bind("<Button-3>", self._on_song_context)
+        self.song_combo.configure(postcommand=self._bind_song_popup)
+        self.version_clear_button = ttk.Button(picker, text="×", width=2,
+            command=self._clear_version_filter, state="disabled")
+        self.version_clear_button.pack(side="right", padx=(3, 0))
+        self.song_context_menu = tk.Menu(self.root, tearoff=False)
         ttk.Button(top, text="解析", command=self._on_analyze).grid(row=0, column=3, **pad)
         ttk.Button(top, text="刷新曲库", command=self._load_song_list).grid(row=0, column=4, **pad)
         sorting = ttk.Frame(top)
@@ -396,13 +265,15 @@ class App:
         ttk.Label(sorting, text="中文按拼音 · 时间由近到远").pack(side="left")
         self.song_time_var = tk.StringVar(value="请选择曲目")
         ttk.Label(top, textvariable=self.song_time_var).grid(
-            row=2, column=0, columnspan=5, sticky="w", **pad)
+            row=2, column=0, columnspan=4, sticky="w", **pad)
+        ttk.Button(top, text="编辑 MIDI", command=self._open_midi_editor).grid(row=2, column=4, **pad)
 
         self.main_tabs = ttk.Notebook(body)
         self.main_tabs.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
         self.visual_view = PerformanceView(self.main_tabs, on_detach=self._open_visual_window,
                                            on_seek=self._on_visual_seek,
-                                           view_mode=self.visual_mode_var, window_span=self.visual_span_var)
+                                           view_mode=self.visual_mode_var, window_span=self.visual_span_var,
+                                           on_key_toggle=self._toggle_available_key, available_keys=self.available_keys)
         self.main_tabs.add(self.visual_view, text="演奏可视化")
         rep = ttk.Frame(self.main_tabs)
         self.main_tabs.add(rep, text="解析报告 / 日志")
@@ -473,6 +344,18 @@ class App:
         self.sustain_check.grid(row=6, column=1, columnspan=3, sticky="w", **pad)
         ttk.Label(param, text="音长、转调和速度等参数在下次起播时应用。",
                   foreground="#666666").grid(row=7, column=0, columnspan=4, sticky="w", **pad)
+
+        self.available_keys_btn = ttk.Button(param, command=self._focus_key_selector)
+        self.available_keys_btn.grid(row=8, column=0, columnspan=2, sticky="w", **pad)
+        self._refresh_keys_button()
+        key_presets = ttk.Frame(param)
+        key_presets.grid(row=8, column=2, columnspan=2, sticky="w", **pad)
+        self.key_preset_buttons = {}
+        for title, keys in (('全选', ALL_KEYS), ('仅中高音', KEY_ROWS[0] + KEY_ROWS[1]), ('清空', ())):
+            button = ttk.Button(key_presets, text=title,
+                                command=lambda keys=keys: self._apply_available_keys(keys))
+            button.pack(side='left', padx=(0, 4))
+            self.key_preset_buttons[title] = button
 
         # 播放模式
         mode = ttk.LabelFrame(body, text="播放模式")
@@ -637,6 +520,46 @@ class App:
                   '断线、切离原神、暂停或停止会释放琴键；文件播放与实时演奏互斥。',
                   wraplength=680).pack(anchor='w', pady=6)
 
+    def _refresh_keys_button(self):
+        self.available_keys_btn.config(text=f"选择可用琴键（{len(self.available_keys)}/21）")
+
+    def _focus_key_selector(self):
+        self.main_tabs.select(self.visual_view)
+        self.visual_view.update_state(self.visual_snapshot, force=True)
+        self.visual_view.keyboard_canvas.focus_set()
+        self.set_status('点击可视化下方琴键即可启用/禁用，暗色划线表示禁用；修改自动保存，换歌保留。')
+
+    def _toggle_available_key(self, key):
+        if key in ALL_KEYS:
+            self._apply_available_keys(self.available_keys ^ {key})
+
+    def _apply_available_keys(self, keys):
+        keys = normalize_available_keys(keys)
+        if keys == self.available_keys:
+            return True
+        self._on_stop()  # 取消待起播回调并释放已经按下的旧键。
+        previous = self.label_store['settings'].get('available_keys')
+        self.label_store['settings']['available_keys'] = [k for row in KEY_ROWS for k in row if k in keys]
+        if not self._save_label_store():
+            if previous is None:
+                self.label_store['settings'].pop('available_keys', None)
+            else:
+                self.label_store['settings']['available_keys'] = previous
+            return False
+        self.available_keys = keys
+        self._refresh_keys_button()
+        for view in (self.visual_view, self.floating_visual):
+            if view is not None:
+                view.set_available_keys(keys)
+                view.update_state(self.visual_snapshot, force=True)
+        if self.tagged:
+            self._update_suggestions()
+            self.transpose_var.set(str(self.suggested_offset))
+            self._refresh_total()
+        self.set_status(f'已启用 {len(keys)}/21 个琴键，转调建议已更新；点击播放或重新连接电子琴开始演奏。'
+                        if keys else '全部琴键已禁用，歌曲和实时输入都不会发音。')
+        return True
+
     def _live_settings(self):
         try:
             transpose = int(self.live_transpose_var.get())
@@ -653,7 +576,7 @@ class App:
             self.live_status_var.set('合并区间请输入 0 到 200 的整数（毫秒）。')
             return None
         settings = LiveSettings(transpose, self.live_fold_var.get(), self.live_hold_var.get(),
-                                self.live_pedal_var.get(), self.live_merge_var.get(), merge_ms)
+                                self.live_pedal_var.get(), self.live_merge_var.get(), merge_ms, self.available_keys)
         self.label_store['settings']['live_midi'] = dict(
             device=self.live_device_var.get(), transpose=transpose, fold=settings.fold,
             follow_release=settings.follow_release, sustain=settings.sustain,
@@ -684,6 +607,9 @@ class App:
     def _start_live(self, delay=5.0):
         settings = self._live_settings()
         if settings is None:
+            return
+        if not settings.available_keys:
+            self.live_status_var.set('请先在“选择可用琴键”中启用至少一个琴键。')
             return
         if self.live_device_var.get() not in self._refresh_midi_ports():
             self.live_status_var.set('请连接并选择一个有效的 MIDI 输入设备。')
@@ -1313,6 +1239,8 @@ class App:
         return self._activate_hotkey(action, text, save=True)
 
     def _activate_all_hotkeys(self):
+        if self.midi_editor is not None or self._closing or self._renaming_song:
+            return
         for action in self.HOTKEY_DEFAULTS:
             if self._activate_hotkey(action, self.hotkey_vars[action].get(), save=False):
                 manager = self.hotkey_managers[action]
@@ -1324,6 +1252,8 @@ class App:
         self.msg_queue.put(("hotkey", action))
 
     def _activate_hotkey(self, action, text, save):
+        if self.midi_editor is not None or self._closing or self._renaming_song:
+            return False
         title = self.HOTKEY_TITLES[action]
         old_manager = self.hotkey_managers.get(action)
         old_text = old_manager.normalized if old_manager else None
@@ -1375,6 +1305,8 @@ class App:
         return True
 
     def _handle_hotkey_action(self, action):
+        if self.midi_editor is not None or self._closing or self._renaming_song:
+            return
         if action == "insert":
             self._insert_label(source="快捷键")
         elif action == "previous":
@@ -1475,11 +1407,12 @@ class App:
         toolbar.pack(fill='x', padx=8, pady=(5, 2))
         ttk.Checkbutton(toolbar, text="置顶显示", variable=self.visual_topmost_var,
                         command=lambda: window.attributes('-topmost', self.visual_topmost_var.get())).pack(side='left')
-        ttk.Label(toolbar, text="显示软件发出的按键状态，便于观察长音与和弦。",
+        ttk.Label(toolbar, text="显示实际按键状态；点击下方琴键可启用/禁用。",
                   foreground='#666666').pack(side='left', padx=12)
         window.attributes('-topmost', self.visual_topmost_var.get())
         self.floating_visual = PerformanceView(scroll.content, view_mode=self.visual_mode_var,
-                                               window_span=self.visual_span_var, on_seek=self._on_visual_seek)
+                                               window_span=self.visual_span_var, on_seek=self._on_visual_seek,
+                                               on_key_toggle=self._toggle_available_key, available_keys=self.available_keys)
         self.floating_visual.pack(fill='both', expand=True, padx=8, pady=(0, 6))
         self.floating_visual.set_schedule(self.visual_notes, self.visual_title, self.visual_detail,
                                           unavailable=self.visual_unavailable)
@@ -1569,10 +1502,34 @@ class App:
         self.playlist_order = list(self.all_songs)
         self._save_label_store()
 
+    def _on_search_changed(self):
+        self._version_focus = None
+        self._filter_songs()
+
+    def _clear_version_filter(self):
+        self._version_focus = None
+        if self.search_var.get():
+            self.search_var.set('')
+        else:
+            self._filter_songs()
+
+    def _on_song_selected(self, event=None):
+        name = self.song_combo.get()
+        self._version_focus = name if related_versions(self.all_songs, self.label_store, name) else None
+        self._filter_songs()
+        self.song_combo.set(name)
+        self._refresh_song_times()
+
     def _filter_songs(self):
         selected = self.song_combo.get()
         kw = self.search_var.get().strip().casefold()
-        shown = [f for f in self.all_songs if kw in f.casefold()] if kw else self.all_songs
+        related = related_versions(self.all_songs, self.label_store, self._version_focus)
+        if related:
+            shown = related
+        else:
+            self._version_focus = None
+            shown = [f for f in self.all_songs if kw in f.casefold()] if kw else self.all_songs
+        self.version_clear_button.configure(state="normal" if related else "disabled")
         self.song_combo["values"] = shown
         if selected in shown:
             self.song_combo.set(selected)
@@ -1585,11 +1542,119 @@ class App:
         self._refresh_song_times()
 
     def _select_in_combo(self, name):
-        vals = list(self.song_combo["values"])
-        if name in vals:
-            self.song_combo.current(vals.index(name))
-        else:
-            self.song_combo.set(name)
+        self.song_combo.set(name)
+        self._on_song_selected()
+
+    def _bind_song_popup(self):
+        popdown = self.root.tk.call('ttk::combobox::PopdownWindow', str(self.song_combo))
+        if not getattr(self, '_song_popup_command', None):
+            self._song_popup_command = self.root.register(self._on_popup_song_context)
+        self.root.tk.call('bind', f'{popdown}.f.l', '<Button-3>',
+                          f'{self._song_popup_command} %W %x %y %X %Y; break')
+
+    def _on_popup_song_context(self, listbox, x, y, root_x, root_y):
+        if not int(self.root.tk.call(listbox, 'size')):
+            return 'break'
+        index = self.root.tk.call(listbox, 'nearest', int(y))
+        bounds = self.root.tk.call(listbox, 'bbox', index)
+        if not bounds or not int(bounds[1]) <= int(y) < int(bounds[1]) + int(bounds[3]):
+            return 'break'
+        name = str(self.root.tk.call(listbox, 'get', index))
+        self.root.tk.call('ttk::combobox::Unpost', str(self.song_combo))
+        self._select_in_combo(name)
+        return self._show_song_menu(name, int(root_x), int(root_y))
+
+    def _on_song_context(self, event):
+        return self._show_song_menu(self.song_combo.get(), event.x_root, event.y_root)
+
+    def _show_song_menu(self, name, x, y):
+        if name not in self.all_songs:
+            return 'break'
+        menu = self.song_context_menu
+        menu.delete(0, 'end')
+        menu.add_command(label='改名…', command=lambda: self._rename_song(name))
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+        return 'break'
+
+    def _rename_song(self, name):
+        if name not in self.all_songs:
+            return False
+        self._on_stop()
+        self._renaming_song = True
+        for manager in list(self.hotkey_managers.values()):
+            manager.stop()
+        self.hotkey_managers.clear()
+        try:
+            title = simpledialog.askstring('曲目改名', '新曲名（可省略 .mid / .midi 扩展名）：',
+                                           initialvalue=Path(name).stem, parent=self.root)
+            return self._rename_song_file(name, title) if title is not None else False
+        finally:
+            self._renaming_song = False
+            self._activate_all_hotkeys()
+
+    def _rename_song_file(self, name, title):
+        try:
+            if name not in self.all_songs:
+                raise ValueError('曲目已不在曲库中，请刷新曲库。')
+            new_name = rename_filename(name, title)
+            if name == new_name:
+                return False
+            old_path = Path(self.music_dir) / name
+            new_path = Path(self.music_dir) / new_name
+            if new_path.exists() and song_key(name) != song_key(new_name):
+                raise FileExistsError('已有同名文件，请换一个名称。')
+            next_store = renamed_song_store(self.label_store, name, new_name)
+            order = list(self.playlist_order)
+            self._on_stop()
+            os.rename(old_path, new_path)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('曲目改名失败', str(error), parent=self.root)
+            return False
+        old_store = self.label_store
+        self.label_store = next_store
+        if not self._save_label_store():
+            self.label_store = old_store
+            try:
+                os.rename(new_path, old_path)
+            except OSError as error:
+                self.label_store = next_store
+                self._library_metadata_dirty = True
+                self._finish_song_rename(name, new_name, order)
+                messagebox.showerror('曲目记忆尚未保存',
+                    f'文件已改名为 {new_name}，但记忆保存失败且无法恢复旧文件名：{error}\n'
+                    '请检查目录写入权限，然后点击“刷新曲库”重试保存。', parent=self.root)
+                return False
+            messagebox.showerror('曲目改名失败', '无法保存歌曲记忆，已恢复原文件名。', parent=self.root)
+            return False
+        self._finish_song_rename(name, new_name, order)
+        self.set_status(f'已改名为 {new_name}，标签、歌曲记忆与自定义版本关联已保留。')
+        return True
+
+    def _finish_song_rename(self, name, new_name, order):
+        self.all_songs = [new_name if item == name else item for item in self.all_songs]
+        self.playlist_order = [new_name if item == name else item for item in order]
+        if self._version_focus == name:
+            self._version_focus = new_name
+        if self.current_song_name == name:
+            self.current_song_name, self.current_song_key = new_name, song_key(new_name)
+            self._set_visual_schedule(self.visual_notes, self.visual_snapshot, title=new_name,
+                                      unavailable=self.visual_unavailable)
+        editor = self.midi_editor
+        if editor is not None:
+            old_path, new_path = Path(self.music_dir) / name, Path(self.music_dir) / new_name
+            if editor.document.path == old_path.resolve():
+                editor.document.path = new_path.resolve()
+                editor._changed('曲目名称已更新。')
+            if editor.export_path == old_path.resolve():
+                editor.export_path = new_path.resolve()
+        if self.search_var.get() and self.search_var.get().casefold() not in new_name.casefold():
+            self.search_var.set('')
+        self.song_combo.set(new_name)
+        self._sort_song_list()
+        self.song_combo.set(new_name)
         self._refresh_song_times()
 
     def _refresh_song_times(self):
@@ -1619,6 +1684,62 @@ class App:
         order = [name for name in (self.playlist_order or self.all_songs)
                  if name in self.all_songs or name == self.current_song_name]
         return order or list(self.all_songs)
+
+    # ---------- 原谱编辑 ----------
+    def _open_midi_editor(self):
+        if self.midi_editor is not None:
+            self.midi_editor.deiconify()
+            self.midi_editor.lift()
+            self.midi_editor.focus_set()
+            return
+        name = self.song_combo.get()
+        path = os.path.join(self.music_dir, name) if name else ''
+        if not path or not os.path.isfile(path):
+            path = filedialog.askopenfilename(parent=self.root, title="打开 MIDI 编辑",
+                initialdir=self.music_dir, filetypes=[("MIDI 文件", "*.mid *.midi")])
+        if not path:
+            return
+        try:
+            document = MidiDocument.load(path)
+            os.makedirs(self.music_dir, exist_ok=True)
+        except Exception as error:
+            messagebox.showerror("无法编辑 MIDI", str(error), parent=self.root)
+            return
+        self._on_stop()
+        # 真正注销 RegisterHotKey，避免负号、数字等键在编辑器内被系统吞掉。
+        for manager in list(self.hotkey_managers.values()):
+            manager.stop()
+        self.hotkey_managers.clear()
+        try:
+            self.midi_editor = MidiEditorWindow(self.root, document, save_directory=self.music_dir,
+                on_saved=self._on_editor_saved, on_closed=self._on_editor_closed)
+        except Exception as error:
+            self._activate_all_hotkeys()
+            messagebox.showerror("无法打开编辑器", str(error), parent=self.root)
+            return
+        self.set_status("MIDI 编辑器已打开，全局演奏热键暂时停用；关闭编辑器后恢复。")
+
+    def _on_editor_saved(self, path, source=None):
+        link_edited_version(self.label_store, self.music_dir, source, path)
+        self._library_metadata_dirty = True
+        if os.path.normcase(os.path.realpath(path.parent)) == os.path.normcase(os.path.realpath(self.music_dir)):
+            self._load_song_list()
+            if path.name not in self.song_combo['values']:
+                self.search_var.set('')
+            self._select_in_combo(path.name)
+            if self._analyze_song(path.name):
+                self.set_status(f"已保存并解析 {path.name}，可回主窗口点击播放。")
+        else:
+            self._library_metadata_dirty = not self._save_label_store()
+            self.set_status(f"MIDI 已保存到 {path}；放入 songs 目录后可在曲库演奏。")
+        if self._library_metadata_dirty:
+            self.set_status('MIDI 已保存，但自定义版本记录尚未写入；请检查目录权限并刷新曲库重试。')
+
+    def _on_editor_closed(self, editor):
+        if self.midi_editor is editor:
+            self.midi_editor = None
+            if not self._closing:
+                self._activate_all_hotkeys()
 
     # ---------- 解析 ----------
     def _on_analyze(self):
@@ -1751,12 +1872,12 @@ class App:
                 total = performance_duration(notes, speed)
                 tagged = select_tagged_region(tagged, notes, self.play_range['start'] * total,
                                               self.play_range['end'] * total, speed=speed)
-        self.suggested_offsets = {fold: find_best_transpose(tagged, fold) for fold in (False, True)}
+        self.suggested_offsets = {fold: find_best_transpose(tagged, fold, self.available_keys) for fold in (False, True)}
         self.suggested_offset = self.suggested_offsets[self.fold_var.get()]
         gliss_set, gliss_runs = detect_glissando(self.tagged or [])
         report = build_report_text(self.info, tagged, self.suggested_offset,
                                    self.melody_description, gliss_runs, len(gliss_set),
-                                   self.fold_var.get(), self.suggested_offsets)
+                                   self.fold_var.get(), self.suggested_offsets, self.available_keys)
         self.report_text.delete("1.0", "end")
         scope = "当前播放区间" if self._has_play_range() or self._suggestion_source_range is not None else "整曲"
         self.report_text.insert("end", f"转调识别范围：{scope}（{len(tagged)} 个音符）\n" + report + "\n")
@@ -1791,7 +1912,8 @@ class App:
         except ValueError:
             offset = 0
         return finalize_notes(tagged, offset, enable_fold=self.fold_var.get(), log=log,
-                              duration_mode=self.duration_mode_var.get(), sustain_pedal=self.sustain_var.get())
+                              duration_mode=self.duration_mode_var.get(), sustain_pedal=self.sustain_var.get(),
+                              available_keys=self.available_keys)
 
     def _compute_unavailable(self, playable_notes, speed):
         try:
@@ -1799,7 +1921,7 @@ class App:
         except ValueError:
             offset = 0
         return build_unavailable_notes(self._effective_tagged(), offset, self.fold_var.get(),
-                                       playable_notes, speed, self.duration_mode_var.get(), self.sustain_var.get())
+                                       playable_notes, speed, self.duration_mode_var.get(), self.sustain_var.get(), self.available_keys)
 
     # ---------- 进度条拖动 ----------
     def _on_scale_press(self, event):
@@ -2097,7 +2219,11 @@ class App:
                         if gen == self.play_gen else None)
 
     def _on_close(self):
+        if self.midi_editor is not None and not self.midi_editor.confirm_close():
+            return
         self._closing = True
+        if self.midi_editor is not None:
+            self.midi_editor.dispose()
         if self._live_after_id is not None:
             self.root.after_cancel(self._live_after_id)
         if self._visual_after_id is not None:

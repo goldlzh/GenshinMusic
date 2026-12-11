@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass, replace
 
 import mido
+from midi_document import read_midi
 
 
 NOTE_MAP = {
@@ -17,6 +18,19 @@ NOTE_MAP = {
     72: 'Q', 74: 'W', 76: 'E', 77: 'R', 79: 'T', 81: 'Y', 83: 'U',
 }
 LOW_KEY, HIGH_KEY = min(NOTE_MAP), max(NOTE_MAP)
+KEY_ROWS = ('QWERTYU', 'ASDFGHJ', 'ZXCVBNM')
+ALL_KEYS = frozenset(NOTE_MAP.values())
+
+
+def normalize_available_keys(value=None):
+    """Missing settings keep all 21 keys; an explicitly empty selection stays empty."""
+    if value is None or value is ALL_KEYS:
+        return ALL_KEYS
+    if not isinstance(value, (str, list, tuple, set, frozenset)):
+        return ALL_KEYS
+    keys = frozenset(key.upper() for key in value if isinstance(key, str) and key.upper() in ALL_KEYS)
+    return ALL_KEYS if keys == ALL_KEYS else keys
+
 KEY_HOLD_DURATION = 0.040
 KEY_RETRIGGER_GAP = 0.010
 MISSING_NOTE_DURATION = 0.250
@@ -281,39 +295,38 @@ def keep_melody_only(tagged):
     return [note for note in tagged if note.melody]
 
 
-def fold_to_range(note):
-    while note > HIGH_KEY:
-        note -= 12
-    while note < LOW_KEY:
-        note += 12
-    return note if note in NOTE_MAP else None
+def fold_to_range(note, available_keys=None):
+    keys = ALL_KEYS if available_keys is None else available_keys
+    candidates = (pitch for pitch, key in NOTE_MAP.items() if key in keys and (pitch - note) % 12 == 0)
+    return min(candidates, key=lambda pitch: (abs(pitch - note), pitch), default=None)
 
 
-def map_note(note, enable_fold):
-    if note in NOTE_MAP:
+def map_note(note, enable_fold, available_keys=None):
+    keys = ALL_KEYS if available_keys is None else available_keys
+    if NOTE_MAP.get(note) in keys:
         return note
-    return fold_to_range(note) if enable_fold else None
+    return fold_to_range(note, keys) if enable_fold else None
 
 
-def count_playable(tagged, offset, enable_fold=False):
+def count_playable(tagged, offset, enable_fold=False, available_keys=None):
     counts = [0, 0]
     for note in tagged:
-        if map_note(note.pitch + offset, enable_fold) is not None:
+        if map_note(note.pitch + offset, enable_fold, available_keys) is not None:
             counts[0 if note.melody else 1] += 1
     return tuple(counts)
 
 
-def find_best_transpose(tagged, enable_fold=False):
+def find_best_transpose(tagged, enable_fold=False, available_keys=None):
     if not tagged:
         return 0
     melody_line = [note for note in skyline_tag([n for n in tagged if n.melody]) if note.melody]
     best_offset, best_score = 0, None
     for offset in range(-12, 13):
-        mel_count, acc_count = count_playable(tagged, offset, enable_fold)
+        mel_count, acc_count = count_playable(tagged, offset, enable_fold, available_keys)
         folding = contour = collisions = 0
         previous = None
         for note in melody_line:
-            mapped = map_note(note.pitch + offset, enable_fold)
+            mapped = map_note(note.pitch + offset, enable_fold, available_keys)
             if mapped is None:
                 continue
             if previous:
@@ -322,7 +335,7 @@ def find_best_transpose(tagged, enable_fold=False):
             previous = note.pitch, mapped
         sounding = {}
         for note in tagged:
-            mapped = map_note(note.pitch + offset, enable_fold)
+            mapped = map_note(note.pitch + offset, enable_fold, available_keys)
             if mapped is None:
                 continue
             folding += abs(mapped - (note.pitch + offset)) // 12
@@ -345,7 +358,7 @@ def analyze_midi(file_path, log=print):
         return None
     log(f'正在解析 MIDI 文件: {os.path.basename(file_path)} ...')
     try:
-        mid = mido.MidiFile(file_path, clip=True)
+        mid = read_midi(file_path, clip=True)
         tempo_map = build_tempo_map(mid)
         note_bearing = extract_track_notes(mid, tempo_map, mid.ticks_per_beat, log)
         channel_info, drum_notes = inspect_instruments(mid)
@@ -413,7 +426,7 @@ def compress_silence(notes, max_silence=MAX_SILENCE, log=print):
     return result
 
 
-def sustained_note_flags(tagged, duration_mode, transpose_offset=0, enable_fold=False):
+def sustained_note_flags(tagged, duration_mode, transpose_offset=0, enable_fold=False, available_keys=None):
     """长音资格共用于实际按键与红音显示；和弦须含至少两个不同的可映射伴奏键。"""
     if duration_mode == 'score':
         return [True] * len(tagged)
@@ -422,7 +435,7 @@ def sustained_note_flags(tagged, duration_mode, transpose_offset=0, enable_fold=
     flags = [False] * len(tagged)
     if duration_mode != 'chord':
         return flags
-    pitches = [map_note(note.pitch + transpose_offset, enable_fold) for note in tagged]
+    pitches = [map_note(note.pitch + transpose_offset, enable_fold, available_keys) for note in tagged]
     accompaniment = sorted((i for i, note in enumerate(tagged) if not note.melody and pitches[i] is not None),
                            key=lambda i: tagged[i].start)
     unavailable = sorted((i for i, note in enumerate(tagged) if not note.melody and pitches[i] is None),
@@ -456,14 +469,14 @@ def sustained_note_flags(tagged, duration_mode, transpose_offset=0, enable_fold=
 
 
 def finalize_notes(tagged, transpose_offset, enable_fold=False, log=print,
-                   duration_mode='score', sustain_pedal=False):
+                   duration_mode='score', sustain_pedal=False, available_keys=None):
     if duration_mode not in DURATION_MODES:
         duration_mode = 'score'
     tagged = list(tagged)
-    sustained_flags = sustained_note_flags(tagged, duration_mode, transpose_offset, enable_fold)
+    sustained_flags = sustained_note_flags(tagged, duration_mode, transpose_offset, enable_fold, available_keys)
     notes = []
     for index, note in enumerate(tagged):
-        pitch = map_note(note.pitch + transpose_offset, enable_fold)
+        pitch = map_note(note.pitch + transpose_offset, enable_fold, available_keys)
         if pitch is None:
             continue
         sustained = sustained_flags[index]
@@ -552,7 +565,7 @@ def select_tagged_region(tagged, playable_notes, start_seconds, end_seconds, spe
 
 
 def build_unavailable_notes(tagged, transpose_offset, enable_fold, playable_notes,
-                            speed=1.0, duration_mode='score', sustain_pedal=False):
+                            speed=1.0, duration_mode='score', sustain_pedal=False, available_keys=None):
     """保留无法映射的音符，并与实际按键共用时间变换，红音不延长演奏。"""
     resolved = _resolve_schedule(playable_notes, speed)
     tagged = list(tagged)
@@ -560,13 +573,15 @@ def build_unavailable_notes(tagged, transpose_offset, enable_fold, playable_note
                                 origin=min((note.start / speed for note in tagged), default=0.0))
     if duration_mode not in DURATION_MODES:
         duration_mode = 'score'
-    sustained_flags = sustained_note_flags(tagged, duration_mode, transpose_offset, enable_fold)
+    sustained_flags = sustained_note_flags(tagged, duration_mode, transpose_offset, enable_fold, available_keys)
     result = []
     for index, note in enumerate(tagged):
         pitch = note.pitch + transpose_offset
-        if map_note(pitch, enable_fold) is not None:
+        if map_note(pitch, enable_fold, available_keys) is not None:
             continue
         reason = '超出音域' if not enable_fold and not LOW_KEY <= pitch <= HIGH_KEY else '无对应琴键'
+        if map_note(pitch, enable_fold) is not None:
+            reason = '对应琴键已禁用'
         if enable_fold:
             while pitch > HIGH_KEY:
                 pitch -= 12
@@ -584,8 +599,8 @@ def performance_duration(notes, speed=1.0):
     return max((note.end for note in build_schedule(notes, speed)), default=0.0)
 
 
-def count_chords(tagged, offset, enable_fold):
-    times = sorted(note.start for note in tagged if map_note(note.pitch + offset, enable_fold) is not None)
+def count_chords(tagged, offset, enable_fold, available_keys=None):
+    times = sorted(note.start for note in tagged if map_note(note.pitch + offset, enable_fold, available_keys) is not None)
     groups = chords = i = 0
     while i < len(times):
         j = i + 1

@@ -2,11 +2,16 @@
 
 import ctypes
 from ctypes import wintypes
+import logging
 import threading
+
+import mido
+
+
+logger = logging.getLogger(__name__)
 
 
 def decode_short_message(packed):
-    import mido
     status = packed & 0xFF
     if not 0x80 <= status < 0xF0:
         return None
@@ -94,6 +99,11 @@ class WindowsMidiPort:
             if self.closed:
                 return
             self.closed = True
-            self.backend.api.midiInStop(self.handle)
-            self.backend.api.midiInReset(self.handle)
-            self.backend.api.midiInClose(self.handle)
+            for name in ('midiInStop', 'midiInReset', 'midiInClose'):
+                try:
+                    status = getattr(self.backend.api, name)(self.handle)
+                except OSError:
+                    logger.exception('%s failed', name)
+                    continue
+                if status:
+                    logger.warning('%s returned WinMM status %d', name, status)

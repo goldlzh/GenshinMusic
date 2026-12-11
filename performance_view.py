@@ -7,7 +7,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from midi_engine import NOTE_MAP, PlaybackSnapshot, TIME_EPSILON
+from midi_engine import NOTE_MAP, PlaybackSnapshot, TIME_EPSILON, normalize_available_keys
 
 
 KEYS = tuple(NOTE_MAP.values())
@@ -19,6 +19,7 @@ COLORS = {
     'melody': '#72b6ff', 'accompaniment': '#b19bf3', 'past': '#506078',
     'active': '#5ce5af', 'recent': '#f7c873', 'text': '#dce6f4',
     'muted': '#8da0b8', 'key': '#233449', 'cursor': '#f7c873',
+    'key_disabled': '#151e2a', 'key_disabled_text': '#69788b',
     'unavailable': '#ff737d', 'unavailable_past': '#a8525e', 'outside_grid': '#563440',
     'play_range': '#20394b', 'range_boundary': '#87cce9', 'selection_anchor': '#d5a1f5',
 }
@@ -80,7 +81,8 @@ def note_color(index, note, snapshot):
 
 
 class PerformanceView(ttk.Frame):
-    def __init__(self, parent, *, on_detach=None, on_seek=None, view_mode=None, window_span=None):
+    def __init__(self, parent, *, on_detach=None, on_seek=None, view_mode=None, window_span=None,
+                 on_key_toggle=None, available_keys=None):
         super().__init__(parent)
         self.index = ScheduleIndex()
         self.unavailable_index = ScheduleIndex()
@@ -89,6 +91,8 @@ class PerformanceView(ttk.Frame):
         self.song_name = ''
         self.detail = ''
         self.on_seek = on_seek
+        self.on_key_toggle = on_key_toggle
+        self.available_keys = normalize_available_keys(available_keys)
         self._drawn_timeline = None
         self.view_mode = view_mode or tk.StringVar(self, value='五线谱时值')
         self.window_span = window_span or tk.StringVar(self, value='8 秒')
@@ -108,7 +112,6 @@ class PerformanceView(ttk.Frame):
         self.follow_var = tk.BooleanVar(self, value=True)
 
         toolbar = ttk.Frame(self)
-        toolbar.pack(fill='x', pady=(2, 3))
         ttk.Label(toolbar, text='谱面:').pack(side='left', padx=(4, 3))
         view_combo = ttk.Combobox(toolbar, textvariable=self.view_mode, state='readonly',
                                   values=('五线谱时值', '长条谱'), width=12)
@@ -134,24 +137,44 @@ class PerformanceView(ttk.Frame):
         self.canvas.tag_bind('unavailable', '<Leave>', self._hide_unavailable_hint)
         self.time_scrollbar = ttk.Scrollbar(self, orient='horizontal', command=self._scroll_time)
         self.keyboard_canvas = tk.Canvas(self, height=66, background=COLORS['background'],
-                                         highlightthickness=0)
+                                         highlightthickness=0, cursor='hand2' if on_key_toggle else '')
+        self.keyboard_canvas.bind('<Button-1>', self._on_key_click)
         legend = ttk.Label(self, text='绿：按下  蓝/紫：旋律/伴奏  灰：已释放/跳过  红：无法演奏  金边：刚触发；线长表示音长',
                             font=('Microsoft YaHei UI', 8))
-        hint = ttk.Label(self, text='滚轮：前后浏览 · Shift+滚轮：微调 · 左键：仅调整进度，手动播放',
+        hint = ttk.Label(self, text='谱面：滚轮浏览、左键定位；琴键：点击启用/禁用（暗色划线）· 自动保存',
                          font=('Microsoft YaHei UI', 8))
-        self.status_var = tk.StringVar(value='解析歌曲后显示谱面；按键状态来自播放器。')
+        self.status_var = tk.StringVar(value='下方琴键可点击启用/禁用；解析歌曲后显示谱面。')
         self.status_label = ttk.Label(self, textvariable=self.status_var, font=('Microsoft YaHei UI', 8))
-        # 先为键盘与说明保留空间，缩小时只压缩谱面，避免底部状态被挤掉。
+        # 可点击键盘优先保留完整三排；矮窗口先压缩说明与谱面，不隐藏低音键。
+        self.keyboard_canvas.pack(side='bottom', fill='x')
+        toolbar.pack(fill='x', pady=(2, 3))
         self.status_label.pack(side='bottom', fill='x', padx=3, pady=(0, 2))
         hint.pack(side='bottom', anchor='w', padx=3)
         legend.pack(side='bottom', anchor='w', padx=3)
-        self.keyboard_canvas.pack(side='bottom', fill='x')
         self.time_scrollbar.pack(side='bottom', fill='x')
         self.canvas.pack(fill='both', expand=True)
         self.bind('<Configure>', self._invalidate)
 
     def _invalidate(self, event=None):
         self._last_signature = None
+
+    def set_available_keys(self, keys):
+        keys = normalize_available_keys(keys)
+        if keys != self.available_keys:
+            self.available_keys = keys
+            self._invalidate()
+            self.update_state(self.snapshot, force=True)
+
+    def _on_key_click(self, event):
+        # 键盘和谱面分属两个 Canvas；只命中实际键框，行标题和键间空隙不处理。
+        if self.on_key_toggle is not None:
+            for key, (rect, _) in self._key_items.items():
+                x1, y1, x2, y2 = self.keyboard_canvas.coords(rect)
+                if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+                    # 设置由 App 保存成功后同步回来，避免保存失败时显示状态与实际状态不符。
+                    self.on_key_toggle(key)
+                    break
+        return 'break'
 
     def set_schedule(self, notes, song_name='', detail='', *, unavailable=()):
         self.index = ScheduleIndex(notes)
@@ -532,12 +555,16 @@ class PerformanceView(ttk.Frame):
                                                text=f'{key} · {pitch_name(key)}', font=('Consolas', 9, 'bold'))
                     self._key_items[key] = rect, text
         for key, (rect, text) in self._key_items.items():
-            pressed = key in active_keys
-            style = (pressed, key in recent_keys)
+            enabled = key in self.available_keys
+            pressed = enabled and key in active_keys
+            triggered = enabled and key in recent_keys
+            style = (enabled, pressed, triggered)
             if self._key_styles.get(key) == style:
                 continue
-            fill = COLORS['active'] if pressed else COLORS['key']
-            outline = COLORS['recent'] if key in recent_keys and not pressed else fill
-            canvas.itemconfigure(rect, fill=fill, outline=outline, width=2 if key in recent_keys else 1)
-            canvas.itemconfigure(text, fill=COLORS['background'] if pressed else COLORS['text'])
+            fill = COLORS['key_disabled'] if not enabled else COLORS['active'] if pressed else COLORS['key']
+            outline = COLORS['recent'] if triggered and not pressed else fill
+            text_color = COLORS['key_disabled_text'] if not enabled else COLORS['background'] if pressed else COLORS['text']
+            font = ('Consolas', 9, 'bold') if enabled else ('Consolas', 9, 'bold', 'overstrike')
+            canvas.itemconfigure(rect, fill=fill, outline=outline, width=2 if triggered else 1)
+            canvas.itemconfigure(text, fill=text_color, font=font)
             self._key_styles[key] = style
