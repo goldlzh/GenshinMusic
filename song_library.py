@@ -2,8 +2,12 @@
 
 import math
 import os
+import copy
+from pathlib import Path
+import re
 import time
 import unicodedata
+import uuid
 from functools import lru_cache
 
 from pypinyin import lazy_pinyin
@@ -45,6 +49,97 @@ def song_name_key(name):
 def song_entry(store, name):
     entry = store.get("songs", {}).get(song_key(name))
     return entry if isinstance(entry, dict) else {}
+
+
+def edit_group(store, name):
+    if not isinstance(name, str):
+        return None
+    value = song_entry(store, name).get('edit_group')
+    return value if isinstance(value, str) and value else None
+
+
+def related_versions(names, store, selected):
+    """Keep the library's current order; only recorded edits belong together."""
+    group = edit_group(store, selected)
+    if group is None or selected not in names:
+        return []
+    related = [name for name in names if edit_group(store, name) == group]
+    return related if len(related) > 1 else []
+
+
+def link_edited_version(store, music_dir, source, destination):
+    """A stable group survives renaming, branching edits and reopening the app."""
+    library = os.path.normcase(os.path.realpath(music_dir))
+    paths = [Path(path).resolve() if path else None for path in (source, destination)]
+    settings = store.setdefault('settings', {})
+    external = settings.get('midi_edit_sources')
+    if not isinstance(external, dict):
+        external = settings['midi_edit_sources'] = {}
+    def inside(path):
+        return path is not None and os.path.normcase(str(path.parent)) == library
+    def identity(path):
+        return os.path.normcase(str(path))
+    origin = paths[0]
+    group = (edit_group(store, origin.name) if inside(origin) else external.get(identity(origin))) if origin else None
+    if not isinstance(group, str) or not group:
+        group = uuid.uuid4().hex
+    for path in paths:
+        if path is None:
+            continue
+        if inside(path):
+            songs = store.setdefault('songs', {})
+            entry = songs.get(song_key(path.name))
+            if not isinstance(entry, dict):
+                entry = songs[song_key(path.name)] = {'file': path.name, 'labels': []}
+            entry['edit_group'] = group
+        else:
+            external[identity(path)] = group
+    return group
+
+
+def copy_destination(directory, source):
+    """Suggest an unused copy name, including when editing an existing copy."""
+    stem = Path(source).stem if source else '新曲目'
+    stem = re.sub(r'(?:-编辑(?:\(\d+\))?)+$', '', stem) or '新曲目'
+    directory = Path(directory)
+    index = 1
+    while True:
+        suffix = '' if index == 1 else f'({index})'
+        path = directory / f'{stem}-编辑{suffix}.mid'
+        if not path.exists():
+            return path
+        index += 1
+
+
+def rename_filename(old_name, title):
+    title = title.strip()
+    if not title or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in title):
+        raise ValueError('名称不能为空，且不能包含路径或 <>:"/\\|?* 等字符。')
+    suffix = Path(old_name).suffix
+    if title.lower().endswith(('.mid', '.midi')):
+        filename = title
+        stem = title[:-len(Path(title).suffix)]
+    else:
+        stem, filename = title, title + suffix
+    if not stem or stem.endswith(('.', ' ')) or stem.split('.')[0].upper() in {
+            'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)),
+            *(f'LPT{i}' for i in range(1, 10)), 'COM¹', 'COM²', 'COM³', 'LPT¹', 'LPT²', 'LPT³'}:
+        raise ValueError('请使用有效的 Windows 文件名，不能以点结尾或使用设备保留名。')
+    if len(filename.encode('utf-16-le')) // 2 > 255:
+        raise ValueError('文件名过长，请缩短名称。')
+    return filename
+
+
+def renamed_song_store(store, old_name, new_name):
+    result = copy.deepcopy(store)
+    songs = result.setdefault('songs', {})
+    entry = songs.pop(song_key(old_name), {})
+    if not isinstance(entry, dict):
+        entry = {}
+    entry['file'] = new_name
+    entry.setdefault('labels', [])
+    songs[song_key(new_name)] = entry
+    return result
 
 
 def sort_songs(names, store, mode):

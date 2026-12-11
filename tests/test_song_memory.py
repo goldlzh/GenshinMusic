@@ -705,7 +705,7 @@ class AppMemoryTests(unittest.TestCase):
         self.assertEqual(self.app.visual_title, '')
 
     def test_fold_switch_selects_separately_computed_transpose(self):
-        with mock.patch.object(gui, "find_best_transpose", side_effect=lambda notes, fold: -2 if fold else 3):
+        with mock.patch.object(gui, "find_best_transpose", side_effect=lambda notes, fold, keys: -2 if fold else 3):
             self.app.fold_var.set(False)
             self.app._on_mapping_change()
             self.assertEqual(self.app.transpose_var.get(), "3")

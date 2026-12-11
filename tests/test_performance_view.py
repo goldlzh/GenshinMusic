@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 from types import SimpleNamespace
 
-from midi_engine import PlaybackSnapshot, ScheduledNote, UnavailableNote
+from midi_engine import ALL_KEYS, KEY_ROWS, PlaybackSnapshot, ScheduledNote, UnavailableNote
 from performance_view import COLORS, KEYS, PerformanceView, ScheduleIndex, note_color, time_text
 
 
@@ -350,6 +350,51 @@ class CanvasTests(unittest.TestCase):
         self.assertIsNone(self.view.play_range)
         self.assertIsNone(self.view.selection_anchor)
         self.assertEqual(self.view.index.total, 0)
+
+    def test_keyboard_clicks_hit_all_three_rows_but_ignore_titles_and_gaps_after_resize(self):
+        callback = mock.Mock()
+        seek = mock.Mock()
+        self.view.on_key_toggle = callback
+        self.view.on_seek = seek
+        self.view.set_schedule([])
+        for width in (680, 1264):
+            with mock.patch.object(self.view.keyboard_canvas, 'winfo_width', return_value=width):
+                self.draw(PlaybackSnapshot())
+                self.assertEqual(len(self.view._key_items), 21)
+                for row, keys in enumerate(KEY_ROWS):
+                    for key in keys:
+                        x1, y1, x2, y2 = self.view.keyboard_canvas.coords(self.view._key_items[key][0])
+                        self.assertEqual(int((y1 + y2) / 2 // 22), row)
+                        self.view._on_key_click(SimpleNamespace(x=(x1 + x2) / 2, y=(y1 + y2) / 2))
+                        callback.assert_called_with(key)
+                callback.reset_mock()
+                for x, y in ((17, 11), (0, 0), (37, 22), (width - 1, 11), (width + 1, 11)):
+                    self.view._on_key_click(SimpleNamespace(x=x, y=y))
+                x1, y1, x2, y2 = self.view.keyboard_canvas.coords(self.view._key_items['Q'][0])
+                self.view._on_key_click(SimpleNamespace(x=x2 + 2, y=(y1 + y2) / 2))
+                callback.assert_not_called()
+        self.assertEqual(self.view.available_keys, ALL_KEYS)  # Controller must confirm/save changes.
+        self.assertTrue(self.view.keyboard_canvas.bind('<Button-1>'))
+        seek.assert_not_called()
+
+    def test_disabled_key_style_survives_stale_playback_resize_and_new_song(self):
+        self.draw(PlaybackSnapshot(1, 'playing', (0, 1), ((0, 1),)), now=1)
+        self.view.set_available_keys(ALL_KEYS - {'A'})
+        canvas = self.view.keyboard_canvas
+        rect, label = self.view._key_items['A']
+        self.assertEqual(canvas.itemcget(rect, 'fill'), COLORS['key_disabled'])
+        self.assertEqual(canvas.itemcget(rect, 'outline'), COLORS['key_disabled'])
+        self.assertIn('overstrike', canvas.itemcget(label, 'font'))
+        self.assertEqual(canvas.itemcget(self.view._key_items['D'][0], 'fill'), COLORS['active'])
+        self.view.set_schedule([ScheduledNote(0, 1, 'Q', True)])
+        with mock.patch.object(canvas, 'winfo_width', return_value=1100):
+            self.draw(PlaybackSnapshot())
+            rect, label = self.view._key_items['A']
+            self.assertEqual(canvas.itemcget(rect, 'fill'), COLORS['key_disabled'])
+            self.assertIn('overstrike', canvas.itemcget(label, 'font'))
+            self.view.set_available_keys(ALL_KEYS)
+            self.assertEqual(canvas.itemcget(rect, 'fill'), COLORS['key'])
+            self.assertNotIn('overstrike', canvas.itemcget(label, 'font'))
 
 
 if __name__ == '__main__':

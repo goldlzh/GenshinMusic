@@ -8,7 +8,7 @@ import queue
 import threading
 import time
 
-from midi_engine import KeyboardPlayer, NOTE_MAP, map_note, DRUM_CHANNEL
+from midi_engine import KeyboardPlayer, NOTE_MAP, map_note, DRUM_CHANNEL, ALL_KEYS, normalize_available_keys
 
 
 @dataclass(frozen=True)
@@ -19,8 +19,10 @@ class LiveSettings:
     sustain: bool = True
     merge: bool = True
     merge_window_ms: int = 30
+    available_keys: frozenset = ALL_KEYS
 
     def __post_init__(self):
+        object.__setattr__(self, "available_keys", normalize_available_keys(self.available_keys))
         if not 0 <= self.merge_window_ms <= 200:
             raise ValueError('合并区间必须在 0～200ms 之间')
 
@@ -74,7 +76,7 @@ class LiveNoteState:
         source = (channel, getattr(message, 'note', None))
         actions = []
         if message.type == 'note_on' and message.velocity > 0:
-            pitch = map_note(message.note + self.settings.transpose, self.settings.fold)
+            pitch = map_note(message.note + self.settings.transpose, self.settings.fold, self.settings.available_keys)
             if pitch is None:
                 return []
             key = NOTE_MAP[pitch]
