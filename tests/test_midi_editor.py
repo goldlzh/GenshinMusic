@@ -20,7 +20,7 @@ class MidiEditorTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='midi-editor-test-')
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.original = self.base / 'original.mid'
         fixture().save(self.original)
         self.original_bytes = self.original.read_bytes()

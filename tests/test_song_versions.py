@@ -210,7 +210,7 @@ class VersionAppTests(unittest.TestCase):
         self.assertTrue(e.save())
         old_path = e.export_path
         self.assertTrue(app._rename_song_file(old_path.name, '自定义版本'))
-        new_path = self.base / 'songs' / '自定义版本.mid'
+        new_path = (self.base / 'songs' / '自定义版本.mid').resolve()
         self.assertEqual(e.export_path, new_path)
         self.assertEqual(e.document.path, new_path)
         e.transpose(1)

@@ -379,8 +379,9 @@ class MidiDocumentTests(unittest.TestCase):
 
     def test_copy_save_never_overwrites_a_file_created_after_name_selection(self):
         with tempfile.TemporaryDirectory() as directory:
-            original = Path(directory) / 'original.mid'
-            target = Path(directory) / 'copy.mid'
+            root = Path(directory).resolve()
+            original = root / 'original.mid'
+            target = root / 'copy.mid'
             fixture().save(original)
             doc = MidiDocument.load(original)
             doc.move(doc.notes, delta_pitch=1)
